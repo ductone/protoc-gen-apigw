@@ -17,6 +17,7 @@ import (
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protodesc"
 	"google.golang.org/protobuf/reflect/protoregistry"
+	"google.golang.org/protobuf/types/descriptorpb"
 	"google.golang.org/protobuf/types/pluginpb"
 	"gopkg.in/yaml.v3"
 
@@ -104,7 +105,7 @@ func renderOrPanic(t *testing.T, target string) (map[string]string, error) {
 			}
 			artifacts, err = nil, failure
 		}()
-		artifacts, err = renderArtifacts(t, target)
+		artifacts, err = renderArtifacts(loadDescriptorFixture(t), target)
 	}()
 	if err != nil {
 		return nil, err
@@ -112,10 +113,9 @@ func renderOrPanic(t *testing.T, target string) (map[string]string, error) {
 	return artifacts, nil
 }
 
-func renderArtifacts(t *testing.T, target string) (map[string]string, error) {
-	fixtures := loadDescriptorFixture(t)
+func renderArtifacts(fixtures map[string]*descriptorpb.FileDescriptorProto, targets ...string) (map[string]string, error) {
 	req := &pluginpb.CodeGeneratorRequest{
-		FileToGenerate: []string{target},
+		FileToGenerate: targets,
 		Parameter:      proto.String("paths=source_relative"),
 	}
 	seen := map[string]bool{}
@@ -147,8 +147,10 @@ func renderArtifacts(t *testing.T, target string) (map[string]string, error) {
 		req.ProtoFile = append(req.ProtoFile, protodesc.ToFileDescriptorProto(fd))
 		return nil
 	}
-	if err := walk(target); err != nil {
-		return nil, err
+	for _, target := range targets {
+		if err := walk(target); err != nil {
+			return nil, err
+		}
 	}
 
 	payload, err := proto.Marshal(req)

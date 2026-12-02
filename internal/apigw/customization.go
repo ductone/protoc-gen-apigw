@@ -138,9 +138,9 @@ type tfDecl struct {
 	patchSet    []patchField
 	patchRemove []string
 	jsonPointer string
-	// applied records the first pointer the declaration was applied at, which
-	// is only needed for the unconsumed-annotation diagnostic.
-	applied bool
+	importOnly  bool
+	referenced  bool
+	applied     bool
 }
 
 // opsFor expands a declaration into overlay operations at pointer. Every
@@ -236,8 +236,7 @@ func sameOperation(a, b tfoverlay.Operation) bool {
 	return errA == nil && errB == nil && string(ab) == string(bb)
 }
 
-// tfCollector holds every declaration in one generated proto file plus the
-// bookkeeping that proves each one was applied.
+// tfCollector holds the request's declarations and the active document.
 type tfCollector struct {
 	decls  map[string]*tfDecl
 	order  []string
@@ -297,6 +296,7 @@ func (c *tfCollector) emit(decls []*tfDecl, places map[apigw_v1.OpenAPICustomiza
 		if !ok {
 			continue
 		}
+		registered.referenced = true
 		pointer, available := places[registered.target]
 		if !available {
 			if reason, known := unavailable[registered.target]; known {
@@ -326,9 +326,8 @@ func (c *tfCollector) blockReason(id, reason string) {
 	}
 }
 
-// verify fails generation when a declared annotation was never applied. An
-// annotation that vanishes silently is worse than one that fails the build: the
-// author believes Terraform behavior was customized when it was not.
+// verify checks that declarations on targets and referenced imports applied
+// somewhere in the request. An import may contain schemas the targets never emit.
 func (c *tfCollector) verify() error {
 	if len(c.decls) == 0 {
 		return nil
@@ -336,7 +335,7 @@ func (c *tfCollector) verify() error {
 	unapplied := make([]string, 0)
 	for _, id := range c.order {
 		d := c.decls[id]
-		if d.applied {
+		if d.applied || d.importOnly && !d.referenced {
 			continue
 		}
 		reason := c.blockedReasons[id]
@@ -559,13 +558,37 @@ func (c *tfCollector) declareFile(f pgs.File) {
 	}
 }
 
-// declareFileEntities walks every entity the generator can emit from f and
-// registers its annotations, so that verify can prove each one was applied.
+func (c *tfCollector) declareRequest(targets []pgs.File) {
+	seen := make(map[pgs.FilePath]bool, len(targets))
+	var imports []pgs.File
+	for _, f := range targets {
+		seen[f.InputPath()] = true
+		c.declareFileEntities(f)
+		imports = append(imports, f.Imports()...)
+	}
+
+	firstImport := len(c.order)
+	for len(imports) > 0 {
+		f := imports[0]
+		imports = imports[1:]
+		if seen[f.InputPath()] {
+			continue
+		}
+		seen[f.InputPath()] = true
+		// Imported schemas can appear in target documents. File, service, and
+		// operation annotations belong to documents generated from the import itself.
+		c.declareFileSchemas(f)
+		imports = append(imports, f.Imports()...)
+	}
+	for _, id := range c.order[firstImport:] {
+		c.decls[id].importOnly = true
+	}
+}
+
+// declareFileEntities registers the annotations on a generation target.
 func (c *tfCollector) declareFileEntities(f pgs.File) {
 	c.declareFile(f)
-	for _, m := range f.Messages() {
-		c.declareMessageTree(m)
-	}
+	c.declareFileSchemas(f)
 	for _, svc := range f.Services() {
 		sext := &apigw_v1.ServiceOptions{}
 		if _, err := svc.Extension(apigw_v1.E_Service, sext); err == nil {
@@ -580,6 +603,12 @@ func (c *tfCollector) declareFileEntities(f pgs.File) {
 				c.declareOperation(method, op, i)
 			}
 		}
+	}
+}
+
+func (c *tfCollector) declareFileSchemas(f pgs.File) {
+	for _, m := range f.Messages() {
+		c.declareMessageTree(m)
 	}
 }
 

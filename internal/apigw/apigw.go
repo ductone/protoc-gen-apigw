@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 
 	"github.com/davecgh/go-spew/spew"
@@ -34,9 +36,8 @@ type Module struct {
 	// ex key = /v1/thing/{0}/other_static_path/{1}
 	canonicalRouteMapper map[string]*canonicalRoute
 
-	// tf collects the customization annotations declared in the file currently
-	// being processed. Execute processes targets sequentially, and the
-	// collector is replaced at the start of every file.
+	// tf tracks declarations across the generation request and operations
+	// separately for each OpenAPI document.
 	tf *tfCollector
 }
 
@@ -57,20 +58,7 @@ func (m *Module) Name() string {
 }
 
 func (m *Module) Execute(targets map[string]pgs.File, pkgs map[string]pgs.Package) []pgs.Artifact {
-	for _, f := range targets {
-		m.processFile(m.ctx, f)
-	}
-	return m.Artifacts()
-}
-
-func (m *Module) processFile(ctx pgsgo.Context, f pgs.File) {
-	m.tf = newTFCollector()
-	m.tf.declareFileEntities(f)
-
-	// The emitter has no error return on every path a customization can be
-	// reached from, so it reports a bad annotation by panicking with a
-	// tfError. Convert that into a normal generator failure here, so a bad
-	// annotation produces a clean diagnostic rather than a Go stack trace.
+	// Declaration and emission can both report a bad annotation as a tfError.
 	defer func() {
 		r := recover()
 		if r == nil {
@@ -83,18 +71,28 @@ func (m *Module) processFile(ctx pgsgo.Context, f pgs.File) {
 		panic(r)
 	}()
 
+	files := make([]pgs.File, 0, len(targets))
+	for _, name := range slices.Sorted(maps.Keys(targets)) {
+		files = append(files, targets[name])
+	}
+	m.tf = newTFCollector()
+	m.tf.declareRequest(files)
+	for _, f := range files {
+		m.processFile(m.ctx, f)
+	}
+	if err := m.tf.verify(); err != nil {
+		m.Fail(err.Error())
+		return nil
+	}
+	return m.Artifacts()
+}
+
+func (m *Module) processFile(ctx pgsgo.Context, f pgs.File) {
 	out := bytes.Buffer{}
 	rendered, err := m.applyTemplate(ctx, &out, f)
 	if err != nil {
 		m.Logf("couldn't apply template: %s", err)
 		m.Fail("code generation failed")
-		return
-	}
-	// Verify after every document has been built: an annotation that no emitted
-	// document applied is a bug in the annotation, and failing the build is the
-	// only way to keep it from silently changing nothing.
-	if err := m.tf.verify(); err != nil {
-		m.Fail(err.Error())
 		return
 	}
 	// We didn't find anything to render so skip writing the file
