@@ -498,8 +498,11 @@ projection of each entity named by a scoped operation:
    source that share operation"); give the operation an explicit
    `terraform-resource` or `terraform-datasource` of `null`, or scope the
    override to the whole entity.
-3. Find the entity's root schema: exactly one component whose
-   `x-speakeasy-entity` contains the name.
+3. Find the entity's root schema among components whose `x-speakeasy-entity`
+   contains the name. If several components bind the name, exactly one must
+   be reachable from the selected read operations' successful responses. For
+   entities without a selected read operation, use all selected successful
+   responses.
 4. Find the spine: the components on a path from the entity's request and
    successful response schemas to a destination component. A destination the
    entity cannot reach is an error, because the override would do nothing.
@@ -510,12 +513,16 @@ projection of each entity named by a scoped operation:
    A copy is named `<key>.tf.<EntityName>` (for example
    `bookstore.v1.Book.tf.ArchivedBook`) and gets
    `x-speakeasy-name-override: <existing override or short name><EntityName>`. A
-   collision with an existing key or override is an error.
+   collision with an existing key or override is an error. Copies start without
+   entity bindings, so intermediate copies cannot introduce additional bindings
+   for other entities.
 6. Rewrite the `$ref`s and discriminator mappings of spine components and of the
    entity's operations to the copies.
 7. Move the entity binding. The copy of the root schema carries
    `x-speakeasy-entity: <name>`; the name is removed from the original, and a
-   one-element list collapses to a string.
+   one-element list collapses to a string. A kind-restricted projection fails
+   if an unselected operation of the same entity still reaches the original
+   root and would lose that binding.
 8. Apply the entity's operations at the copies' pointers.
 
 The returned `ProjectionReport` lists, per entity, the operations, the copies,
@@ -544,7 +551,10 @@ tfoverlay validate -spec openapi.yaml merged.yaml merged.entities.yaml
 tfoverlay apply    -spec openapi.yaml -o terraform.yaml -report report.json -projection-overlay projection.yaml merged.yaml merged.entities.yaml
 ```
 
-`merge` and `validate` run `VerifyStandard` on the global part. `apply
+`merge` omits a part when it has no actions and removes any previous regular
+output file at that part's path. Pass only the output files produced by the
+current run to `validate` or `apply`. `merge` and `validate` run
+`VerifyStandard` on the global part. `apply
 -projection-overlay` writes the change from the spec to the output as a standard
 Overlay, so the projection can be reviewed and applied with standard tooling.
 

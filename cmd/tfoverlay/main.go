@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 
 	"github.com/ductone/protoc-gen-apigw/tfoverlay"
 )
@@ -100,6 +101,25 @@ func writeOutput(path string, stdout io.Writer, data []byte) error {
 	return os.WriteFile(path, data, outputPerm)
 }
 
+// A missing part has no valid Overlay document. Remove a previous regular
+// output file when its part is absent on this run.
+func writeMergedPart(path string, data []byte) error {
+	if data != nil {
+		return os.WriteFile(path, data, outputPerm)
+	}
+	info, err := os.Lstat(path)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("cannot remove stale overlay output %q: it is not a regular file", path)
+	}
+	return os.Remove(path)
+}
+
 func runMerge(args []string, stdout io.Writer) error {
 	fs := newFlags("merge")
 	spec := fs.String("spec", "", "OpenAPI document the overlays apply to")
@@ -119,13 +139,20 @@ func runMerge(args []string, stdout io.Writer) error {
 	if err != nil {
 		return err
 	}
-	if rendered.Entities != nil {
-		if *entities == "" {
-			return fmt.Errorf("the merged overlay has entity-scoped operations; pass -entities")
+	if rendered.Entities != nil && *entities == "" {
+		return fmt.Errorf("the merged overlay has entity-scoped operations; pass -entities")
+	}
+	globalFile := *out != "" && *out != "-"
+	if *entities != "" {
+		if globalFile && filepath.Clean(*out) == filepath.Clean(*entities) {
+			return fmt.Errorf("-o and -entities must name different files")
 		}
-		if err := os.WriteFile(*entities, rendered.Entities, outputPerm); err != nil {
+		if err := writeMergedPart(*entities, rendered.Entities); err != nil {
 			return err
 		}
+	}
+	if globalFile {
+		return writeMergedPart(*out, rendered.Global)
 	}
 	return writeOutput(*out, stdout, rendered.Global)
 }

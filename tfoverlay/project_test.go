@@ -441,6 +441,98 @@ components:
           type: string
 `
 
+func TestApplyTerraformSelectsRootFromReadResponse(t *testing.T) {
+	spec := strings.Replace(sharedKindSpec, "    ThingInput:\n      type: object\n", "    ThingInput:\n      type: object\n      x-speakeasy-entity: Thing\n", 1)
+	// The create response also reaches a tagged schema. Use POST for the read
+	// and add an external GET so projection has to copy the resource's root.
+	spec = strings.Replace(spec, "$ref: '#/components/schemas/Thing'\n  /things/{id}:", "$ref: '#/components/schemas/ThingInput'\n  /things/{id}:", 1)
+	spec = strings.Replace(spec, "/things/{id}:\n    get:", "/things/{id}:\n    post:", 1)
+	spec = strings.Replace(spec, "components:\n", `  /other:
+    get:
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Thing'
+components:
+`, 1)
+	ops := []Operation{scopedOp(t, "/components/schemas/Thing/properties/id", "x-a", `1`, &EntityScope{Name: "Thing"})}
+	out, report, err := ApplyTerraform([]byte(spec), ops)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := Rebinding{Name: "Thing", From: "Thing", To: "Thing.tf.Thing"}
+	if got := report.Entities[0].Rebinding; got == nil || *got != want {
+		t.Fatalf("rebinding = %+v, want %+v", got, want)
+	}
+	doc := decode(t, out)
+	if schemaOf(doc, "ThingInput")[entityExtension] != "Thing" || schemaOf(doc, want.To)[entityExtension] != "Thing" {
+		t.Fatal("the input and projected response lost their entity bindings")
+	}
+}
+
+func TestApplyTerraformDoesNotCopyForeignEntityBindings(t *testing.T) {
+	spec := strings.Replace(string(readTestdata(t, "spec.yaml")), appView+":\n      type: object", appView+":\n      type: object\n      x-speakeasy-entity: Other Entity", 1)
+	if !strings.Contains(spec, "x-speakeasy-entity: Other Entity") {
+		t.Fatal("the test did not tag the intermediate schema")
+	}
+	out, _, err := ApplyTerraform([]byte(spec), iga4347Ops(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	doc := decode(t, out)
+	if schemaOf(doc, appView)[entityExtension] != "Other Entity" {
+		t.Fatal("the original schema lost its entity binding")
+	}
+	if _, exists := schemaOf(doc, viewCloneKey)[entityExtension]; exists {
+		t.Fatal("the intermediate copy acquired a foreign entity binding")
+	}
+}
+
+func TestApplyTerraformRejectsMovingBindingAwayFromOtherKind(t *testing.T) {
+	spec := strings.Replace(sharedKindSpec, "x-speakeasy-entity-operation: Thing#read", "x-speakeasy-entity-operation: {terraform-resource: Thing#read}", 1)
+	spec = strings.Replace(spec, "components:\n", `  /thing-search:
+    post:
+      x-speakeasy-entity-operation: {terraform-datasource: Thing#read}
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SearchResponse'
+components:
+`, 1)
+	spec = strings.Replace(spec, "  schemas:\n", `  schemas:
+    SearchResponse:
+      type: object
+      properties:
+        thing:
+          $ref: '#/components/schemas/Thing'
+`, 1)
+	for _, tc := range []struct {
+		kind EntityKind
+		want string
+	}{
+		{EntityKindResource, "POST /thing-search"},
+		{EntityKindDataSource, "GET /things/{id}"},
+	} {
+		t.Run(string(tc.kind), func(t *testing.T) {
+			ops := []Operation{scopedOp(t, "/components/schemas/Thing/properties/id", "x-a", `1`, &EntityScope{Name: "Thing", Kind: tc.kind})}
+			_, _, err := ApplyTerraform([]byte(spec), ops)
+			if err == nil || !strings.Contains(err.Error(), "cannot move the entity binding") || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("error = %v, want binding conflict naming %s", err, tc.want)
+			}
+		})
+	}
+	t.Run("whole entity", func(t *testing.T) {
+		ops := []Operation{scopedOp(t, "/components/schemas/Thing/properties/id", "x-a", `1`, &EntityScope{Name: "Thing"})}
+		if _, _, err := ApplyTerraform([]byte(spec), ops); err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+
 func TestApplyTerraformProjectionErrors(t *testing.T) {
 	thing := func(kind EntityKind) *EntityScope { return &EntityScope{Name: "Thing", Kind: kind} }
 	idPointer := "/components/schemas/Thing/properties/id"
@@ -500,13 +592,15 @@ func TestApplyTerraformProjectionErrors(t *testing.T) {
 			name:    "the entity has no root schema",
 			spec:    strings.Replace(sharedKindSpec, "      x-speakeasy-entity: Thing\n", "", 1),
 			ops:     []Operation{scopedOp(t, idPointer, "x-a", `1`, thing(EntityKindAny))},
-			wantErr: "expected exactly one schema",
+			wantErr: "no schema has x-speakeasy-entity",
 		},
 		{
-			name:    "the entity has two root schemas",
-			spec:    strings.Replace(sharedKindSpec, "    ThingInput:\n      type: object\n", "    ThingInput:\n      type: object\n      x-speakeasy-entity: Thing\n", 1),
+			name: "the read response reaches two tagged schemas",
+			spec: strings.Replace(sharedKindSpec, "    ThingInput:\n      type: object\n", "    ThingInput:\n      type: object\n      x-speakeasy-entity: Thing\n", 1) + `        input:
+          $ref: '#/components/schemas/ThingInput'
+`,
 			ops:     []Operation{scopedOp(t, idPointer, "x-a", `1`, thing(EntityKindAny))},
-			wantErr: "expected exactly one schema",
+			wantErr: "successful read responses: reachable bindings [Thing ThingInput]",
 		},
 		{
 			name:    "a removal that cannot apply",

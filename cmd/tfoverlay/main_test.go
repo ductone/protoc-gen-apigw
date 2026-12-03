@@ -116,3 +116,52 @@ func TestMerge(t *testing.T) {
 		t.Fatalf("merge without a spec: exit %d, %q", code, stderr)
 	}
 }
+
+func TestMergeRemovesAbsentParts(t *testing.T) {
+	spec := filepath.Join(testdata, "spec.yaml")
+	scoped := filepath.Join(testdata, "scoped.terraform_entity_overlay.yaml")
+	dir := t.TempDir()
+	global := filepath.Join(dir, "global.yaml")
+	if err := os.WriteFile(global, []byte(`overlay: 1.1.0
+info:
+  title: Global test overlay
+  version: 0.0.0
+actions:
+  - target: $
+    update:
+      x-test: true
+x-apigw-terraform:
+  part: global
+`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out := filepath.Join(dir, "merged.yaml")
+	entities := filepath.Join(dir, "merged.entities.yaml")
+	merge := func(inputs ...string) {
+		t.Helper()
+		args := []string{"merge", "-spec", spec, "-o", out, "-entities", entities}
+		if code, _, stderr := runCLI(t, append(args, inputs...)...); code != 0 {
+			t.Fatalf("merge exit %d: %s", code, stderr)
+		}
+	}
+	validate := func(part string) {
+		t.Helper()
+		if code, _, stderr := runCLI(t, "validate", "-spec", spec, part); code != 0 {
+			t.Fatalf("validate %s exit %d: %s", part, code, stderr)
+		}
+	}
+
+	merge(global, scoped)
+	validate(out)
+	validate(entities)
+	merge(scoped)
+	if _, err := os.Stat(out); !os.IsNotExist(err) {
+		t.Fatalf("global output should be absent after scoped-only merge: %v", err)
+	}
+	validate(entities)
+	merge(global)
+	if _, err := os.Stat(entities); !os.IsNotExist(err) {
+		t.Fatalf("entity output should be absent after global-only merge: %v", err)
+	}
+	validate(out)
+}

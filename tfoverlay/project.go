@@ -275,12 +275,20 @@ func operationSignature(ops []Operation) string {
 // ---------------------------------------------------------------------------
 
 type entityOperation struct {
-	label string // "METHOD /path"
-	node  *yaml.Node
-	// resource and datasource report which Terraform constructs of the entity the
-	// operation serves.
-	resource   bool
-	datasource bool
+	label      string // "METHOD /path"
+	node       *yaml.Node
+	resource   entityRole
+	datasource entityRole
+}
+
+type entityRole struct {
+	bound bool
+	read  bool
+}
+
+func (op *entityOperation) reads(kind EntityKind) bool {
+	return kind != EntityKindDataSource && op.resource.read ||
+		kind != EntityKindResource && op.datasource.read
 }
 
 func projectEntity(doc *yaml.Node, name string, kind EntityKind, ops []Operation) (*EntityProjection, error) {
@@ -305,21 +313,22 @@ func projectEntity(doc *yaml.Node, name string, kind EntityKind, ops []Operation
 		return nil, fail("%v", err)
 	}
 	selected := map[string]bool{}
-	var selectedOps []*entityOperation
+	var selectedOps, unselectedOps []*entityOperation
 	for _, eo := range entityOps {
 		serves := false
 		switch kind {
 		case EntityKindResource:
-			serves = eo.resource
+			serves = eo.resource.bound
 		case EntityKindDataSource:
-			serves = eo.datasource
+			serves = eo.datasource.bound
 		default:
-			serves = eo.resource || eo.datasource
+			serves = eo.resource.bound || eo.datasource.bound
 		}
 		if !serves {
+			unselectedOps = append(unselectedOps, eo)
 			continue
 		}
-		if kind == EntityKindResource && eo.datasource || kind == EntityKindDataSource && eo.resource {
+		if kind == EntityKindResource && eo.datasource.bound || kind == EntityKindDataSource && eo.resource.bound {
 			return nil, fail("cannot split resource and data source that share operation %s; "+
 				"give it an explicit terraform-resource or terraform-datasource of null, or scope the override to the whole entity", eo.label)
 		}
@@ -329,18 +338,6 @@ func projectEntity(doc *yaml.Node, name string, kind EntityKind, ops []Operation
 	if len(selectedOps) == 0 {
 		return nil, fail("no operation of the entity is bound by %s", entityOperationExtension)
 	}
-
-	// The entity's root schema is the one component bound to the entity name.
-	var roots []string
-	for i := 0; i+1 < len(schemas.Content); i += 2 {
-		if entityNames(mappingChild(schemas.Content[i+1], entityExtension))[name] {
-			roots = append(roots, schemas.Content[i].Value)
-		}
-	}
-	if len(roots) != 1 {
-		return nil, fail("expected exactly one schema with %s %q, found %d", entityExtension, name, len(roots))
-	}
-	entityRoot := roots[0]
 
 	// Component graph.
 	graph := map[string]map[string]bool{}
@@ -364,37 +361,22 @@ func projectEntity(doc *yaml.Node, name string, kind EntityKind, ops []Operation
 			}
 		})
 	}
+	entityRoot, err := findEntityRoot(schemas, graph, selectedOps, name, kind)
+	if err != nil {
+		return nil, fail("%v", err)
+	}
 
 	// Entity operation schemas: request bodies and successful responses.
 	var opSchemas []*yaml.Node
 	external := map[string]bool{}
-	reach := map[string]bool{}
-	var queue []string
 	for _, eo := range selectedOps {
 		nodes, err := operationSchemaNodes(eo)
 		if err != nil {
 			return nil, fail("%v", err)
 		}
 		opSchemas = append(opSchemas, nodes...)
-		for _, n := range nodes {
-			walkRefs(n, func(ref *yaml.Node) {
-				if to, _, ok := splitSchemaRef(ref.Value); ok && !reach[to] {
-					reach[to] = true
-					queue = append(queue, to)
-				}
-			})
-		}
 	}
-	for len(queue) > 0 {
-		cur := queue[0]
-		queue = queue[1:]
-		for next := range graph[cur] {
-			if !reach[next] {
-				reach[next] = true
-				queue = append(queue, next)
-			}
-		}
-	}
+	reach := reachableSchemas(opSchemas, graph)
 
 	// Destination components.
 	targets := map[string]bool{}
@@ -421,7 +403,7 @@ func projectEntity(doc *yaml.Node, name string, kind EntityKind, ops []Operation
 	spine := map[string]bool{}
 	for target := range targets {
 		back := map[string]bool{target: true}
-		queue = []string{target}
+		queue := []string{target}
 		for len(queue) > 0 {
 			cur := queue[0]
 			queue = queue[1:]
@@ -466,6 +448,17 @@ func projectEntity(doc *yaml.Node, name string, kind EntityKind, ops []Operation
 					changed = true
 					break
 				}
+			}
+		}
+	}
+	if spine[entityRoot] && !inPlace[entityRoot] {
+		for _, eo := range unselectedOps {
+			nodes, err := operationSchemaNodes(eo)
+			if err != nil {
+				return nil, fail("%v", err)
+			}
+			if reachableSchemas(nodes, graph)[entityRoot] {
+				return nil, fail("cannot move the entity binding from schema %q while unselected operation %s still reaches it; scope the override to the whole entity", entityRoot, eo.label)
 			}
 		}
 	}
@@ -519,6 +512,9 @@ func projectEntity(doc *yaml.Node, name string, kind EntityKind, ops []Operation
 		cp := copyNode(original)
 		if cp.Kind != yaml.MappingNode {
 			return nil, fail("component %q is not an object schema", key)
+		}
+		if idx := findKey(cp, entityExtension); idx >= 0 {
+			cp.Content = append(cp.Content[:idx], cp.Content[idx+2:]...)
 		}
 		setMappingValue(cp, nameOverrideExtension, scalarNode("!!str", override))
 		copies[key] = cp
@@ -579,6 +575,82 @@ func projectEntity(doc *yaml.Node, name string, kind EntityKind, ops []Operation
 	return projection, nil
 }
 
+// findEntityRoot uses the read response to distinguish the root from tagged
+// request schemas. For an entity without reads, consider all its responses.
+func findEntityRoot(schemas *yaml.Node, graph map[string]map[string]bool, ops []*entityOperation, name string, kind EntityKind) (string, error) {
+	var roots []string
+	for i := 0; i+1 < len(schemas.Content); i += 2 {
+		if entityNames(mappingChild(schemas.Content[i+1], entityExtension))[name] {
+			roots = append(roots, schemas.Content[i].Value)
+		}
+	}
+	if len(roots) == 1 {
+		return roots[0], nil
+	}
+	if len(roots) == 0 {
+		return "", fmt.Errorf("no schema has %s %q", entityExtension, name)
+	}
+
+	var reads []*entityOperation
+	for _, op := range ops {
+		if op.reads(kind) {
+			reads = append(reads, op)
+		}
+	}
+	responseDescription := "successful responses"
+	if len(reads) > 0 {
+		ops = reads
+		responseDescription = "successful read responses"
+	}
+	var responses []*yaml.Node
+	for _, op := range ops {
+		nodes, err := operationResponseSchemaNodes(op)
+		if err != nil {
+			return "", err
+		}
+		responses = append(responses, nodes...)
+	}
+	reach := reachableSchemas(responses, graph)
+	var candidates []string
+	for _, root := range roots {
+		if reach[root] {
+			candidates = append(candidates, root)
+		}
+	}
+	if len(candidates) == 1 {
+		return candidates[0], nil
+	}
+	sort.Strings(roots)
+	sort.Strings(candidates)
+	return "", fmt.Errorf("cannot identify one root schema from %s: reachable bindings %v, all bindings %v", responseDescription, candidates, roots)
+}
+
+func reachableSchemas(nodes []*yaml.Node, graph map[string]map[string]bool) map[string]bool {
+	reach := map[string]bool{}
+	var queue []string
+	add := func(key string) {
+		if !reach[key] {
+			reach[key] = true
+			queue = append(queue, key)
+		}
+	}
+	for _, node := range nodes {
+		walkRefs(node, func(ref *yaml.Node) {
+			if key, _, ok := splitSchemaRef(ref.Value); ok {
+				add(key)
+			}
+		})
+	}
+	for len(queue) > 0 {
+		key := queue[0]
+		queue = queue[1:]
+		for child := range graph[key] {
+			add(child)
+		}
+	}
+	return reach
+}
+
 // entityOperations lists the operations bound to name, with the construct each
 // serves.
 func entityOperations(doc *yaml.Node, name string) ([]*entityOperation, error) {
@@ -605,7 +677,7 @@ func entityOperations(doc *yaml.Node, name string) ([]*entityOperation, error) {
 			if err != nil {
 				return nil, fmt.Errorf("%s %s: %w", strings.ToUpper(method), path, err)
 			}
-			if !resource && !datasource {
+			if !resource.bound && !datasource.bound {
 				continue
 			}
 			out = append(out, &entityOperation{
@@ -625,25 +697,27 @@ func entityOperations(doc *yaml.Node, name string) ([]*entityOperation, error) {
 // also its data source when it includes the read operation, the only one a data
 // source performs. The object form names each construct separately, and null
 // suppresses one.
-func entityRoles(node *yaml.Node, name string) (bool, bool, error) {
+func entityRoles(node *yaml.Node, name string) (entityRole, entityRole, error) {
 	switch node.Kind {
 	case yaml.ScalarNode, yaml.SequenceNode:
 		matched, read := refsEntity(node, name)
-		return matched, matched && read, nil
+		return entityRole{bound: matched, read: read}, entityRole{bound: matched && read, read: read}, nil
 	case yaml.MappingNode:
-		var resource, datasource bool
+		var resource, datasource entityRole
 		for i := 0; i+1 < len(node.Content); i += 2 {
-			matched, _ := refsEntity(node.Content[i+1], name)
+			matched, read := refsEntity(node.Content[i+1], name)
 			switch node.Content[i].Value {
 			case terraformResourceKey:
-				resource = resource || matched
+				resource.bound = resource.bound || matched
+				resource.read = resource.read || read
 			case terraformDatasourceKey:
-				datasource = datasource || matched
+				datasource.bound = datasource.bound || matched
+				datasource.read = datasource.read || read
 			}
 		}
 		return resource, datasource, nil
 	default:
-		return false, false, fmt.Errorf("unsupported %s value", entityOperationExtension)
+		return entityRole{}, entityRole{}, fmt.Errorf("unsupported %s value", entityOperationExtension)
 	}
 }
 
@@ -688,38 +762,50 @@ func refsEntity(node *yaml.Node, name string) (bool, bool) {
 // operationSchemaNodes returns the request body and successful response
 // schemas of an operation.
 func operationSchemaNodes(eo *entityOperation) ([]*yaml.Node, error) {
-	var nodes []*yaml.Node
-	collect := func(holder *yaml.Node, what string) error {
-		if holder == nil {
-			return nil
-		}
-		if mappingChild(holder, "$ref") != nil {
-			return fmt.Errorf("%s of %s is a component reference, which is not supported", what, eo.label)
-		}
-		content := mappingChild(holder, "content")
-		if content == nil {
-			return nil
-		}
-		for i := 0; i+1 < len(content.Content); i += 2 {
-			if schema := mappingChild(content.Content[i+1], "schema"); schema != nil {
-				nodes = append(nodes, schema)
-			}
-		}
-		return nil
-	}
-	if err := collect(mappingChild(eo.node, "requestBody"), "the request body"); err != nil {
+	request, err := contentSchemas(mappingChild(eo.node, "requestBody"), eo.label, "the request body")
+	if err != nil {
 		return nil, err
 	}
+	responses, err := operationResponseSchemaNodes(eo)
+	if err != nil {
+		return nil, err
+	}
+	return append(request, responses...), nil
+}
+
+func operationResponseSchemaNodes(eo *entityOperation) ([]*yaml.Node, error) {
+	var nodes []*yaml.Node
 	if responses := mappingChild(eo.node, "responses"); responses != nil {
 		for i := 0; i+1 < len(responses.Content); i += 2 {
-			if isSuccessStatus(responses.Content[i].Value) {
-				if err := collect(responses.Content[i+1], "response "+responses.Content[i].Value); err != nil {
-					return nil, err
-				}
+			code := responses.Content[i].Value
+			if !isSuccessStatus(code) {
+				continue
 			}
+			schemas, err := contentSchemas(responses.Content[i+1], eo.label, "response "+code)
+			if err != nil {
+				return nil, err
+			}
+			nodes = append(nodes, schemas...)
 		}
 	}
 	return nodes, nil
+}
+
+func contentSchemas(holder *yaml.Node, operation, location string) ([]*yaml.Node, error) {
+	if mappingChild(holder, "$ref") != nil {
+		return nil, fmt.Errorf("%s of %s is a component reference, which is not supported", location, operation)
+	}
+	content := mappingChild(holder, "content")
+	if content == nil {
+		return nil, nil
+	}
+	var schemas []*yaml.Node
+	for i := 0; i+1 < len(content.Content); i += 2 {
+		if schema := mappingChild(content.Content[i+1], "schema"); schema != nil {
+			schemas = append(schemas, schema)
+		}
+	}
+	return schemas, nil
 }
 
 func isSuccessStatus(code string) bool {
