@@ -4,13 +4,17 @@ import (
 	"bytes"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 
 	"github.com/davecgh/go-spew/spew"
 	pgs "github.com/lyft/protoc-gen-star"
 	pgsgo "github.com/lyft/protoc-gen-star/lang/go"
+
+	"github.com/ductone/protoc-gen-apigw/tfoverlay"
 )
 
 func New() pgs.Module {
@@ -31,6 +35,10 @@ type Module struct {
 	// that way overlapping routes can be detected if the param names are different
 	// ex key = /v1/thing/{0}/other_static_path/{1}
 	canonicalRouteMapper map[string]*canonicalRoute
+
+	// tf tracks declarations across the generation request and operations
+	// separately for each OpenAPI document.
+	tf *tfCollector
 }
 
 type canonicalRoute struct {
@@ -50,8 +58,31 @@ func (m *Module) Name() string {
 }
 
 func (m *Module) Execute(targets map[string]pgs.File, pkgs map[string]pgs.Package) []pgs.Artifact {
-	for _, f := range targets {
+	// Declaration and emission can both report a bad annotation as a tfError.
+	defer func() {
+		r := recover()
+		if r == nil {
+			return
+		}
+		if te, ok := r.(tfError); ok {
+			m.Fail(te.msg)
+			return
+		}
+		panic(r)
+	}()
+
+	files := make([]pgs.File, 0, len(targets))
+	for _, name := range slices.Sorted(maps.Keys(targets)) {
+		files = append(files, targets[name])
+	}
+	m.tf = newTFCollector()
+	m.tf.declareRequest(files)
+	for _, f := range files {
 		m.processFile(m.ctx, f)
+	}
+	if err := m.tf.verify(); err != nil {
+		m.Fail(err.Error())
+		return nil
 	}
 	return m.Artifacts()
 }
@@ -94,11 +125,14 @@ func (m *Module) applyTemplate(ctx pgsgo.Context, w *bytes.Buffer, f pgs.File) (
 			return false, err
 		}
 		oasBuf := &bytes.Buffer{}
-		err = m.renderOpenAPI(ctx, oasBuf, service)
+		overlay, err := m.renderOpenAPI(ctx, oasBuf, service)
 		if err != nil {
 			return false, err
 		}
 		m.AddGeneratorFile(oasName, oasBuf.String())
+		if err := m.addOverlayFile(f, service.Name().LowerSnakeCase().String(), overlay, oasBuf.Bytes()); err != nil {
+			return false, err
+		}
 	}
 
 	err := m.renderForcedMessages(ctx, f)
@@ -135,7 +169,7 @@ func (m *Module) applyTemplate(ctx pgsgo.Context, w *bytes.Buffer, f pgs.File) (
 func (m *Module) renderForcedMessages(ctx pgsgo.Context, f pgs.File) error {
 	forcedMessageOpenAPIFilename := m.ctx.OutputPath(f).SetExt(fmt.Sprintf(".%s.oas31.yaml", f.Package().ProtoName().LowerSnakeCase())).String()
 	oasBuf := &bytes.Buffer{}
-	rendered, err := m.renderOpenAPIWithoutService(ctx, oasBuf, f)
+	overlay, rendered, err := m.renderOpenAPIWithoutService(ctx, oasBuf, f)
 	if err != nil {
 		return err
 	}
@@ -143,5 +177,21 @@ func (m *Module) renderForcedMessages(ctx pgsgo.Context, f pgs.File) error {
 		return nil
 	}
 	m.AddGeneratorFile(forcedMessageOpenAPIFilename, oasBuf.String())
+	return m.addOverlayFile(f, f.Package().ProtoName().LowerSnakeCase().String(), overlay, oasBuf.Bytes())
+}
+
+// addOverlayFile emits the Terraform overlay for one OpenAPI document, an
+// OpenAPI Overlay rendered against that document. An overlay with nothing in
+// it is not emitted.
+func (m *Module) addOverlayFile(f pgs.File, owner string, ov *tfoverlay.Overlay, doc []byte) error {
+	if ov.Empty() {
+		return nil
+	}
+	data, err := ov.Render(doc)
+	if err != nil {
+		return err
+	}
+	name := m.ctx.OutputPath(f).SetExt(fmt.Sprintf(".%s.%s", owner, tfoverlay.ArtifactSuffix)).String()
+	m.AddGeneratorFile(name, string(data))
 	return nil
 }
