@@ -7,18 +7,17 @@ jobs:
   go-lint:
     runs-on: ubuntu-latest
     steps:
-      # The v1 golangci-lint (config uses removed v1-only settings) cannot read Go 1.27 export data, so the
-      # lint job stays on the Go it was already using; tests and releases run on 1.27.3.
+      # Go 1.24 satisfies go.mod and stays within golangci-lint v1 support.
       - name: Install Go
         uses: actions/setup-go@v4
         with:
-          go-version: 1.22.x
+          go-version: 1.24.x
       - name: Checkout code
         uses: actions/checkout@v3
       - name: Run linters
         uses: golangci/golangci-lint-action@v5
         with:
-          version: latest
+          version: v1.64.8
           args: --timeout=3m
   go-test:
     strategy:
