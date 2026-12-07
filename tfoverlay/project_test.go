@@ -15,6 +15,7 @@ import (
 )
 
 const (
+	thingEntity    = "Thing"
 	appEntitlement = "c1.api.app.v1.AppEntitlement"
 	appView        = "c1.api.app.v1.AppEntitlementView"
 	customEntity   = "Custom App Entitlement"
@@ -361,7 +362,7 @@ components:
 `
 
 func TestApplyTerraformClonesAWholeCycle(t *testing.T) {
-	ops := []Operation{scopedOp(t, "/components/schemas/Node/properties/label", "x-speakeasy-name-override", `"title"`, &EntityScope{Name: "Thing"})}
+	ops := []Operation{scopedOp(t, "/components/schemas/Node/properties/label", "x-speakeasy-name-override", `"title"`, &EntityScope{Name: thingEntity})}
 	out, report, err := ApplyTerraform([]byte(cycleSpec), ops)
 	if err != nil {
 		t.Fatal(err)
@@ -372,10 +373,10 @@ func TestApplyTerraformClonesAWholeCycle(t *testing.T) {
 	}
 	thing := schemaOf(doc, "Thing.tf.Thing")
 	node := schemaOf(doc, "Node.tf.Thing")
-	if thing["x-speakeasy-entity"] != "Thing" {
+	if thing["x-speakeasy-entity"] != thingEntity {
 		t.Errorf("the copy of the root must carry the entity: %v", thing)
 	}
-	if _, bound := schemaOf(doc, "Thing")["x-speakeasy-entity"]; bound {
+	if _, bound := schemaOf(doc, thingEntity)["x-speakeasy-entity"]; bound {
 		t.Error("the original root must lose the entity binding")
 	}
 	if thing["properties"].(map[string]interface{})["node"].(map[string]interface{})["$ref"] != "#/components/schemas/Node.tf.Thing" {
@@ -457,17 +458,17 @@ func TestApplyTerraformSelectsRootFromReadResponse(t *testing.T) {
                 $ref: '#/components/schemas/Thing'
 components:
 `, 1)
-	ops := []Operation{scopedOp(t, "/components/schemas/Thing/properties/id", "x-a", `1`, &EntityScope{Name: "Thing"})}
+	ops := []Operation{scopedOp(t, "/components/schemas/Thing/properties/id", "x-a", `1`, &EntityScope{Name: thingEntity})}
 	out, report, err := ApplyTerraform([]byte(spec), ops)
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := Rebinding{Name: "Thing", From: "Thing", To: "Thing.tf.Thing"}
+	want := Rebinding{Name: thingEntity, From: thingEntity, To: "Thing.tf.Thing"}
 	if got := report.Entities[0].Rebinding; got == nil || *got != want {
 		t.Fatalf("rebinding = %+v, want %+v", got, want)
 	}
 	doc := decode(t, out)
-	if schemaOf(doc, "ThingInput")[entityExtension] != "Thing" || schemaOf(doc, want.To)[entityExtension] != "Thing" {
+	if schemaOf(doc, "ThingInput")[entityExtension] != thingEntity || schemaOf(doc, want.To)[entityExtension] != thingEntity {
 		t.Fatal("the input and projected response lost their entity bindings")
 	}
 }
@@ -518,7 +519,7 @@ components:
 		{EntityKindDataSource, "GET /things/{id}"},
 	} {
 		t.Run(string(tc.kind), func(t *testing.T) {
-			ops := []Operation{scopedOp(t, "/components/schemas/Thing/properties/id", "x-a", `1`, &EntityScope{Name: "Thing", Kind: tc.kind})}
+			ops := []Operation{scopedOp(t, "/components/schemas/Thing/properties/id", "x-a", `1`, &EntityScope{Name: thingEntity, Kind: tc.kind})}
 			_, _, err := ApplyTerraform([]byte(spec), ops)
 			if err == nil || !strings.Contains(err.Error(), "cannot move the entity binding") || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("error = %v, want binding conflict naming %s", err, tc.want)
@@ -526,7 +527,7 @@ components:
 		})
 	}
 	t.Run("whole entity", func(t *testing.T) {
-		ops := []Operation{scopedOp(t, "/components/schemas/Thing/properties/id", "x-a", `1`, &EntityScope{Name: "Thing"})}
+		ops := []Operation{scopedOp(t, "/components/schemas/Thing/properties/id", "x-a", `1`, &EntityScope{Name: thingEntity})}
 		if _, _, err := ApplyTerraform([]byte(spec), ops); err != nil {
 			t.Fatal(err)
 		}
@@ -534,7 +535,7 @@ components:
 }
 
 func TestApplyTerraformProjectionErrors(t *testing.T) {
-	thing := func(kind EntityKind) *EntityScope { return &EntityScope{Name: "Thing", Kind: kind} }
+	thing := func(kind EntityKind) *EntityScope { return &EntityScope{Name: thingEntity, Kind: kind} }
 	idPointer := "/components/schemas/Thing/properties/id"
 	tests := []struct {
 		name    string
@@ -624,7 +625,7 @@ func TestApplyTerraformProjectionErrors(t *testing.T) {
 
 func TestApplyTerraformCollidingCloneIsAnError(t *testing.T) {
 	spec := strings.Replace(cycleSpec, "    Node:\n", "    Node.tf.Thing:\n      type: object\n    Node:\n", 1)
-	ops := []Operation{scopedOp(t, "/components/schemas/Node/properties/label", "x-a", `1`, &EntityScope{Name: "Thing"})}
+	ops := []Operation{scopedOp(t, "/components/schemas/Node/properties/label", "x-a", `1`, &EntityScope{Name: thingEntity})}
 	if _, _, err := ApplyTerraform([]byte(spec), ops); err == nil || !strings.Contains(err.Error(), "already exists") {
 		t.Fatalf("error = %v, want a collision error", err)
 	}
@@ -632,8 +633,8 @@ func TestApplyTerraformCollidingCloneIsAnError(t *testing.T) {
 
 func TestApplyTerraformAgreeingSelectorsApplyToTheWholeEntity(t *testing.T) {
 	ops := []Operation{
-		scopedOp(t, "/components/schemas/Thing/properties/id", "x-a", `1`, &EntityScope{Name: "Thing", Kind: EntityKindResource}),
-		scopedOp(t, "/components/schemas/Thing/properties/id", "x-a", `1`, &EntityScope{Name: "Thing", Kind: EntityKindDataSource}),
+		scopedOp(t, "/components/schemas/Thing/properties/id", "x-a", `1`, &EntityScope{Name: thingEntity, Kind: EntityKindResource}),
+		scopedOp(t, "/components/schemas/Thing/properties/id", "x-a", `1`, &EntityScope{Name: thingEntity, Kind: EntityKindDataSource}),
 	}
 	if _, _, err := ApplyTerraform([]byte(sharedKindSpec), ops); err != nil {
 		t.Fatalf("agreeing selectors: %v", err)
